@@ -1,3 +1,4 @@
+import {packReply,unpackReply,validateSuggestion,noMatch,sameSuggestion} from './suggestions.js';
 'use strict';
 const $=s=>document.querySelector(s), app=$('#app'), zone=Intl.DateTimeFormat().resolvedOptions().timeZone, esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const store={get(k){try{return localStorage.getItem(k)}catch{return null}},set(k,v){try{localStorage.setItem(k,v)}catch{}}};
@@ -45,7 +46,8 @@ function calendarView(slots,votes,month,selected,disabled){
 }
 async function guest(id){
  const k='reply:'+id;
- let key=store.get(k),p=await api('/api/polls/'+id,'GET',null,key),votes={...p.own?.votes},name=p.own?.name||'',note=p.own?.note||'';
+ let key=store.get(k),p=await api('/api/polls/'+id,'GET',null,key),votes={...p.own?.votes},name=p.own?.name||'';
+ let {note,suggestion}=unpackReply(p.own?.note),priorNoMatch=false;
  const slots=ordered(p);let view='table',month=dayKey(slots[0].start).slice(0,7),selected=dayKey(slots[0].start),queued=false,saving=false,dirty=false,saveTimer=null;
  savePlan(id,p.title,null,'guest');document.body.dataset.theme=p.theme;
  const status=t=>{const el=$('#success');if(el)el.textContent=t};
@@ -53,37 +55,79 @@ async function guest(id){
  async function sync(){
    if(closed(p))return;
    if(!name.trim()){status('Add your name to save your choices.');return}
-   if(!Object.keys(votes).length&&!note.trim())return;
+   if(!Object.keys(votes).length&&!note.trim()&&!suggestion&&!p.own)return;
    if(saving){queued=true;return}
    if(!key){key=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24)))).replaceAll('+','-').replaceAll('/','_');store.set(k,key)}
+   let wireNote;
+   try{wireNote=packReply(note,suggestion)}catch(e){dirty=true;status('Not saved.');$('#error').textContent=e.message;if($('#retry'))$('#retry').hidden=false;return}
    saving=true;queued=false;dirty=false;status('Saving…');
-   const snapshot={name:name.trim(),note,votes:{...votes},partial:true};
-   try{const r=await api('/api/polls/'+id+'/reply','POST',snapshot,key);key=r.key;store.set(k,key);p.own=snapshot;status(slots.every(slot=>snapshot.votes[slot.id])?'✓ All dates saved. You’re all set!':'✓ Saved automatically');if($('#retry'))$('#retry').hidden=true;if($('#note-status')&&snapshot.note===note&&note.trim())$('#note-status').textContent='Message saved.';if($('#error'))$('#error').textContent='';}
-   catch(e){dirty=true;status('Not saved. Try again.');if($('#retry'))$('#retry').hidden=false;if($('#error'))$('#error').textContent=e.message}
+   const snapshot={name:name.trim(),note:wireNote,votes:{...votes},partial:true};
+   const saved=unpackReply(wireNote);
+   try{const r=await api('/api/polls/'+id+'/reply','POST',snapshot,key);key=r.key;store.set(k,key);p.own=snapshot;status(slots.every(slot=>snapshot.votes[slot.id])?'✓ All dates saved. You’re all set!':'✓ Saved automatically');if($('#retry'))$('#retry').hidden=true;if($('#note-status')&&saved.note===note.trim()&&note.trim())$('#note-status').textContent='Message saved.';if(sameSuggestion(saved.suggestion,suggestion))showSuggestionState(saved.suggestion);if($('#error'))$('#error').textContent='';}
+   catch(e){dirty=true;status('Not saved. Try again.');if($('#retry'))$('#retry').hidden=false;if($('#error'))$('#error').textContent=e.message;if($('#suggestion-status')&&suggestion)$('#suggestion-status').textContent='Not saved yet. Please try again.'}
    finally{saving=false;if(queued){queued=false;sync()}}
  }
  function schedule(){dirty=true;clearTimeout(saveTimer);saveTimer=setTimeout(sync,350)}
+ function showSuggestionState(saved){
+   const el=$('#suggestion-status'), remove=$('#remove-suggestion');
+   if(el)el.textContent=saved?'✓ Suggested date saved. '+p.name+' can see it.':'';
+   if(remove)remove.hidden=!saved;
+ }
+ function updateSuggestionPrompt(){
+   const match=noMatch(slots,votes),detail=$('#suggestion-details'),intro=$('#suggestion-intro');
+   if(!detail||!intro)return;
+   intro.textContent=match?'None of these times quite work? Pick another time that suits you.':'If these times don’t suit you, suggest a different date and time.';
+   if(match&&!priorNoMatch&&!closed(p))detail.open=true;
+   priorNoMatch=match;
+ }
+ function suggestionPanel(isClosed){
+   const saved=unpackReply(p.own?.note).suggestion;
+   return `<details id="suggestion-details" class="optional-note suggestion-panel" ${suggestion||noMatch(slots,votes)?'open':''}><summary>Suggest another date &amp; time</summary><div class="optional-note-body"><p id="suggestion-intro" class="muted"></p><div class="row date-fields"><div class="field"><label for="suggest-start">Starts</label><input id="suggest-start" type="datetime-local" value="${suggestion?local(new Date(suggestion.start)):''}" ${isClosed?'disabled':''}></div><div class="field"><label for="suggest-end">Ends</label><input id="suggest-end" type="datetime-local" value="${suggestion?local(new Date(suggestion.end)):''}" ${isClosed?'disabled':''}></div></div><p class="hint">Times are shown in ${esc(zone)}. No message needed.</p>${isClosed?'':`<div class="row"><button id="send-suggestion" type="button" class="primary">Send suggestion</button><button id="remove-suggestion" type="button" class="outline" ${saved?'':'hidden'}>Remove suggestion</button></div>`}<p id="suggestion-status" class="muted" role="status">${saved?'✓ Suggested date saved. '+esc(p.name)+' can see it.':isClosed?'Voting is closed.':''}</p></div></details>`;
+ }
+ function bindSuggestion(){
+   const start=$('#suggest-start'),end=$('#suggest-end');
+   if(!start)return;
+   start.onchange=()=>{const s=new Date(start.value);if(Number.isFinite(+s)&&(!end.value||new Date(end.value)<=s))end.value=local(new Date(+s+2*3600000))};
+   if($('#send-suggestion'))$('#send-suggestion').onclick=()=>{
+     if(closed(p))return;
+     if(!name.trim()){$('#guestname').focus();status('Add your name first.');return}
+     try{
+       const next=validateSuggestion(start.value,end.value);
+       packReply(note,next);
+       suggestion=next;
+       $('#suggestion-status').textContent='Saving suggestion…';
+       clearTimeout(saveTimer);sync();
+     }catch(e){$('#suggestion-status').textContent=e.message}
+   };
+   if($('#remove-suggestion'))$('#remove-suggestion').onclick=()=>{
+     if(closed(p))return;
+     suggestion=null;start.value='';end.value='';
+     $('#suggestion-status').textContent='Removing suggestion…';clearTimeout(saveTimer);sync();
+   };
+   updateSuggestionPrompt();
+ }
  function drawVotes(){
    const box=$('#vote-area');if(!box)return;box.innerHTML=view==='table'?votesTable(slots,votes,closed(p)):calendarView(slots,votes,month,selected,closed(p));progress();
    box.querySelectorAll('.vote-button').forEach(b=>b.onclick=()=>{if(closed(p))return;if(!name.trim()){$('#guestname').focus();status('Add your name first, then choose your dates.');return}votes[b.dataset.id]=b.dataset.v;drawVotes();schedule()});
+   updateSuggestionPrompt();
    box.querySelectorAll('[data-date]').forEach(b=>b.onclick=()=>{selected=b.dataset.date;drawVotes()});
    const shift=step=>{const d=new Date(month+'-01T12:00:00');d.setMonth(d.getMonth()+step);month=dayKey(d).slice(0,7);selected=slots.map(s=>dayKey(s.start)).find(k=>k.startsWith(month))||'';drawVotes()};
    if($('#prev-month'))$('#prev-month').onclick=()=>shift(-1);if($('#next-month'))$('#next-month').onclick=()=>shift(1);
  }
  function render(){
    const isClosed=closed(p);
-   app.innerHTML=header(p,'You’re invited')+(p.confirmed?confirmed(p):`<section class="panel poll-panel"><div class="poll-head"><div><h2>When are you free?</h2><p class="muted">${isClosed?'Voting has closed. Your saved choices are below.':'Pick the times that work for you. Your votes save automatically.'}</p></div><div class="switch"><button type="button" data-view="table" aria-pressed="${view==='table'}">▤ Table</button><button type="button" data-view="calendar" aria-pressed="${view==='calendar'}">▦ Calendar</button></div></div><div class="guest-ident"><div><strong>Your RSVP</strong><p class="muted">Your votes and message are only visible to ${esc(p.name)}.</p></div><div><label for="guestname">Your name</label><input id="guestname" autocomplete="given-name" maxlength="60" value="${esc(name)}" placeholder="Add your name" ${isClosed?'disabled':''}></div></div><p class="muted">Time zone: ${esc(zone)}</p><div id="vote-area"></div><div class="save-line"><span id="success" role="status">${p.own?(slots.every(slot=>p.own.votes[slot.id])?'✓ All dates saved. You’re all set!':'✓ Saved response'):isClosed?'Voting is closed.':'Add your name first.'}</span><span class="muted" id="response-count"></span></div><div id="error" class="error" role="alert"></div>${isClosed?'':'<button type="button" class="outline small" id="retry" hidden>Retry saving</button>'}</section><details class="optional-note"><summary>${p.own?.note?'View or edit your note':'Add a note (optional)'}</summary><div class="optional-note-body"><div class="field"><label for="note">Message to ${esc(p.name)} (optional)</label><textarea id="note" maxlength="500" placeholder="Only if you feel like it" ${isClosed?'disabled':''}>${esc(note)}</textarea></div><button id="send-note" class="outline" ${isClosed?'disabled':''}>Save note</button> <span class="muted" id="note-status" role="status"></span></div></details>`);
+   app.innerHTML=header(p,'You’re invited')+(p.confirmed?confirmed(p):`<section class="panel poll-panel"><div class="poll-head"><div><h2>When are you free?</h2><p class="muted">${isClosed?'Voting has closed. Your saved choices are below.':'Pick the times that work for you. Your votes save automatically.'}</p></div><div class="switch"><button type="button" data-view="table" aria-pressed="${view==='table'}">▤ Table</button><button type="button" data-view="calendar" aria-pressed="${view==='calendar'}">▦ Calendar</button></div></div><div class="guest-ident"><div><strong>Your RSVP</strong><p class="muted">Your votes and message are only visible to ${esc(p.name)}.</p></div><div><label for="guestname">Your name</label><input id="guestname" autocomplete="given-name" maxlength="60" value="${esc(name)}" placeholder="Add your name" ${isClosed?'disabled':''}></div></div><p class="muted">Time zone: ${esc(zone)}</p><div id="vote-area"></div><div class="save-line"><span id="success" role="status">${p.own?(slots.every(slot=>p.own.votes[slot.id])?'✓ All dates saved. You’re all set!':'✓ Saved response'):isClosed?'Voting is closed.':'Add your name first.'}</span><span class="muted" id="response-count"></span></div><div id="error" class="error" role="alert"></div>${isClosed?'':'<button type="button" class="outline small" id="retry" hidden>Retry saving</button>'}</section>${suggestionPanel(isClosed)}<details class="optional-note"><summary>${note?'View or edit your note':'Add a note (optional)'}</summary><div class="optional-note-body"><div class="field"><label for="note">Message to ${esc(p.name)} (optional)</label><textarea id="note" maxlength="500" placeholder="Only if you feel like it" ${isClosed?'disabled':''}>${esc(note)}</textarea></div><button id="send-note" class="outline" ${isClosed?'disabled':''}>Save note</button> <span class="muted" id="note-status" role="status"></span></div></details>`);
    if(p.confirmed){calendarBind(p,p.slots.find(s=>s.id===p.confirmed));return}
    document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{view=b.dataset.view;document.querySelectorAll('[data-view]').forEach(x=>x.setAttribute('aria-pressed',x===b));drawVotes()});
    $('#guestname').oninput=e=>{name=e.target.value;status(name.trim()?'Ready to vote.':'Add your name first.')};
-   $('#guestname').onchange=()=>{if(p.own||Object.keys(votes).length||note.trim())schedule()};
+   $('#guestname').onchange=()=>{if(p.own||Object.keys(votes).length||note.trim()||suggestion)schedule()};
    $('#note').oninput=e=>{note=e.target.value;$('#note-status').textContent='Unsaved message'};
-   $('#send-note').onclick=async()=>{if(!name.trim()){$('#guestname').focus();status('Add your name first.');return}if(!note.trim()&&!Object.keys(votes).length){$('#note-status').textContent='Write a message first.';return}if(saving){queued=true;$('#note-status').textContent='Saving message…';return}await sync();$('#note-status').textContent=dirty?'Message not saved yet.':'Message saved.'};
+   $('#send-note').onclick=async()=>{if(!name.trim()){$('#guestname').focus();status('Add your name first.');return}if(!note.trim()&&!Object.keys(votes).length&&!suggestion&&!p.own){$('#note-status').textContent='Write a message first.';return}if(saving){queued=true;$('#note-status').textContent='Saving message…';return}await sync();$('#note-status').textContent=dirty?'Message not saved yet.':'Message saved.'};
    if($('#retry'))$('#retry').onclick=()=>{if(!name.trim())$('#guestname').focus();sync()};
-   drawVotes();
+   bindSuggestion();drawVotes();
  }
  render();
- setInterval(async()=>{try{const fresh=await api('/api/polls/'+id,'GET',null,key);const change=fresh.confirmed!==p.confirmed||fresh.deadline!==p.deadline||fresh.votingClosed!==p.votingClosed;p=fresh;if(change){if(p.confirmed||p.votingClosed){votes={...p.own?.votes};name=p.own?.name||name;note=p.own?.note||note;}render()}}catch{}},5000);
+ setInterval(async()=>{try{const fresh=await api('/api/polls/'+id,'GET',null,key);const change=fresh.confirmed!==p.confirmed||fresh.deadline!==p.deadline||fresh.votingClosed!==p.votingClosed;p=fresh;if(change){if(p.confirmed||p.votingClosed){votes={...p.own?.votes};name=p.own?.name||name;({note,suggestion}=unpackReply(p.own?.note));}render()}}catch{}},5000);
 }
 async function dashboard(id){
  const k='host:'+id,key=location.hash.slice(1)||store.get(k);let p=await api('/api/polls/'+id+'/host','GET',null,key);
@@ -91,8 +135,10 @@ async function dashboard(id){
  const invite=location.origin+'/p/'+id,hostlink=location.origin+'/host/'+id+'#'+key;
  let updating=false;
  function render(){
+   const replies=p.replies.map(r=>({...r,...unpackReply(r.note)})),suggestions=replies.filter(r=>r.suggestion);
    const slots=ordered(p),scores=slots.map(s=>{const v={yes:0,maybe:0,no:0};p.replies.forEach(r=>{if(r.votes[s.id] in v)v[r.votes[s.id]]++});return {s,v}}).sort((a,b)=>b.v.yes-a.v.yes||b.v.maybe-a.v.maybe||a.v.no-b.v.no||a.s.start.localeCompare(b.s.start));
-   app.innerHTML=`<div class="invite-grid">${header(p,'Your invitation')}<section class="panel"><h2>Send your invitation</h2><p>Share the guest link with your date or friends.</p><div class="row"><button class="primary" id="invite">Copy invite link</button><button id="share" class="outline">Share</button></div><a class="text-btn" href="${esc(invite)}" target="_blank" rel="noopener">Preview guest page</a><div class="divider"></div><button id="hostlink" class="small outline">Copy private host link</button><p class="hint">Keep your host link safe. It gives access to private responses.</p></section></div>`+confirmed(p)+`<section class="panel"><div class="poll-head"><div><h2>Live availability</h2><p>Your replies update automatically.</p></div><span class="badge">${p.replies.length} ${p.replies.length===1?'reply':'replies'}</span></div><div class="matrix"><table><thead><tr><th>Guest</th>${slots.map(s=>`<th>${esc(fmt(s.start,{weekday:'short',month:'short',day:'numeric'}))}<br><span class="muted">${esc(timeRange(s))}</span></th>`).join('')}</tr></thead><tbody>${p.replies.map(r=>`<tr><td>${esc(r.name)}</td>${slots.map(s=>{const v=r.votes[s.id];return `<td class="${labels[v]?v:''}">${labels[v]?stateIcon[v]+' '+labels[v]:'Not yet'}</td>`}).join('')}</tr>`).join('')||`<tr><td colspan="${slots.length+1}">Waiting for your first reply.</td></tr>`}</tbody></table></div></section><section class="panel"><h2>Find your date</h2><p class="muted">Ranked by the most Yes votes, then Maybe votes.</p>${scores.map(({s,v},i)=>`<div class="slot"><div class="row">${dayTile(s)}${i===0&&v.yes+v.maybe>0?'<span class="badge fixed">Best match</span>':''}</div><div class="score"><span class="yes">${v.yes} Yes</span><span class="maybe">${v.maybe} Maybe</span><span class="no">${v.no} No</span><span>${p.replies.length-v.yes-v.maybe-v.no} Pending</span></div><button class="small ${p.confirmed===s.id?'':'primary'} choose" data-slot="${s.id}" ${p.confirmed===s.id?'disabled':''}>${p.confirmed===s.id?'✓ Confirmed':'Confirm this date ♥'}</button></div>`).join('')}${p.confirmed?'<button id="reopen" class="outline">Reopen voting</button>':''}<div id="error" class="error" role="alert"></div></section><section class="panel"><h2 class="note-heading"><span>♡</span> Messages</h2>${p.replies.filter(r=>r.note).map(r=>`<div class="slot"><h3>${esc(r.name)}</h3><p>${esc(r.note)}</p></div>`).join('')||'<p>No messages yet.</p>'}</section><section class="panel"><h2>Invitation settings</h2><div class="field"><label for="edit-deadline">Reply deadline</label><input id="edit-deadline" type="datetime-local" value="${p.deadline?local(new Date(p.deadline)):''}"></div><div class="row"><button id="save-deadline" class="outline">Save deadline</button><button id="clear-deadline" class="outline">Remove deadline</button></div><div class="divider"></div><button id="delete-plan" class="text-btn">Delete invitation</button></section>`;
+   app.innerHTML=`<div class="invite-grid">${header(p,'Your invitation')}<section class="panel"><h2>Send your invitation</h2><p>Share the guest link with your date or friends.</p><div class="row"><button class="primary" id="invite">Copy invite link</button><button id="share" class="outline">Share</button></div><a class="text-btn" href="${esc(invite)}" target="_blank" rel="noopener">Preview guest page</a><div class="divider"></div><button id="hostlink" class="small outline">Copy private host link</button><p class="hint">Keep your host link safe. It gives access to private responses.</p></section></div>`+confirmed(p)+`<section class="panel"><div class="poll-head"><div><h2>Live availability</h2><p>Your replies update automatically.</p></div><span class="badge">${p.replies.length} ${p.replies.length===1?'reply':'replies'}</span></div><div class="matrix"><table><thead><tr><th>Guest</th>${slots.map(s=>`<th>${esc(fmt(s.start,{weekday:'short',month:'short',day:'numeric'}))}<br><span class="muted">${esc(timeRange(s))}</span></th>`).join('')}</tr></thead><tbody>${p.replies.map(r=>`<tr><td>${esc(r.name)}</td>${slots.map(s=>{const v=r.votes[s.id];return `<td class="${labels[v]?v:''}">${labels[v]?stateIcon[v]+' '+labels[v]:'Not yet'}</td>`}).join('')}</tr>`).join('')||`<tr><td colspan="${slots.length+1}">Waiting for your first reply.</td></tr>`}</tbody></table></div></section><section class="panel"><h2>Suggested alternatives</h2>${suggestions.length?suggestions.map(r=>`<div class="slot"><div class="row"><div>${dayTile(r.suggestion)}<p class="hint">Suggested by ${esc(r.name)}</p></div><button type="button" class="outline small fixed copy-suggestion" data-suggestion="${esc(label(r.suggestion))}">Copy time</button></div></div>`).join(''):'<p class="muted">If your dates don’t work for a guest, their suggested times will appear here.</p>'}</section><section class="panel"><h2>Find your date</h2><p class="muted">Ranked by the most Yes votes, then Maybe votes.</p>${scores.map(({s,v},i)=>`<div class="slot"><div class="row">${dayTile(s)}${i===0&&v.yes+v.maybe>0?'<span class="badge fixed">Best match</span>':''}</div><div class="score"><span class="yes">${v.yes} Yes</span><span class="maybe">${v.maybe} Maybe</span><span class="no">${v.no} No</span><span>${p.replies.length-v.yes-v.maybe-v.no} Pending</span></div><button class="small ${p.confirmed===s.id?'':'primary'} choose" data-slot="${s.id}" ${p.confirmed===s.id?'disabled':''}>${p.confirmed===s.id?'✓ Confirmed':'Confirm this date ♥'}</button></div>`).join('')}${p.confirmed?'<button id="reopen" class="outline">Reopen voting</button>':''}<div id="error" class="error" role="alert"></div></section><section class="panel"><h2 class="note-heading"><span>♡</span> Messages</h2>${replies.filter(r=>r.note).map(r=>`<div class="slot"><h3>${esc(r.name)}</h3><p>${esc(r.note)}</p></div>`).join('')||'<p>No messages yet.</p>'}</section><section class="panel"><h2>Invitation settings</h2><div class="field"><label for="edit-deadline">Reply deadline</label><input id="edit-deadline" type="datetime-local" value="${p.deadline?local(new Date(p.deadline)):''}"></div><div class="row"><button id="save-deadline" class="outline">Save deadline</button><button id="clear-deadline" class="outline">Remove deadline</button></div><div class="divider"></div><button id="delete-plan" class="text-btn">Delete invitation</button></section>`;
+   document.querySelectorAll('.copy-suggestion').forEach(b=>b.onclick=()=>copy(b.dataset.suggestion,b));
    $('#invite').onclick=e=>copy(invite,e.currentTarget);$('#hostlink').onclick=e=>copy(hostlink,e.currentTarget);
    $('#delete-plan').onclick=async()=>{if(!confirm('Delete this invitation and all replies? This cannot be undone.'))return;try{await api('/api/polls/'+id+'/host','DELETE',null,key);const plans=JSON.parse(store.get('saved-plans')||'[]').filter(x=>x.id!==id);store.set('saved-plans',JSON.stringify(plans));store.set(k,'');location.href='/'}catch(e){error(e)}};
    $('#share').onclick=async()=>{const msg=`${p.title}\n${p.message||'When are you free?'}\n${invite}`;if(navigator.share){try{await navigator.share({title:p.title,text:p.message||'When are you free?',url:invite})}catch(err){if(err.name!=='AbortError')copy(msg,$('#share'))}}else copy(msg,$('#share'))};

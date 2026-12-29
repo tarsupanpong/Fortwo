@@ -20,6 +20,7 @@ test('static pages and authenticated same-origin API relay', async () => {
     assert.equal((await fetch(base+'/p/'+'A'.repeat(22))).status,200);
     assert.equal((await fetch(base+'/rose-garden.webp')).headers.get('Content-Type'),'image/webp');
     assert.equal((await fetch(base+'/healthz')).status,200);
+    assert.match((await fetch(base+'/suggestions.js')).headers.get('content-type'),/javascript/);
     const result=await fetch(base+'/api/polls/'+'A'.repeat(22)+'/reply',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+'A'.repeat(32),'Cookie':'secret=notforwarded'},body:JSON.stringify({name:'Example',note:'',votes:{}})});
     assert.equal(result.status,200);
     assert.equal(result.headers.get('set-cookie'),null);
@@ -29,4 +30,28 @@ test('static pages and authenticated same-origin API relay', async () => {
     assert.equal((await fetch(base+'/api/invalid')).status,404);
     assert.equal((await fetch(base+'/api/polls/'+'A'.repeat(22)+'?bad=1')).status,404);
   } finally { server.close(); backend.close(); }
+});
+
+import {packReply,unpackReply,validateSuggestion,noMatch,sameSuggestion} from './public/suggestions.js';
+test('alternative suggestions round-trip alongside existing optional notes',()=>{
+  const alternative=validateSuggestion('2030-03-01T17:00:00Z','2030-03-01T19:00:00Z',Date.parse('2030-02-28'));
+  const saved=packReply('Dinner would be lovely.',alternative);
+  assert.deepEqual(unpackReply(saved),{suggestion:alternative,note:'Dinner would be lovely.'});
+  assert.deepEqual(unpackReply(packReply('',alternative)),{suggestion:alternative,note:''});
+  assert.deepEqual(unpackReply('An old guest message'),{suggestion:null,note:'An old guest message'});
+  assert.deepEqual(unpackReply(packReply('Keep this note',null)),{suggestion:null,note:'Keep this note'});
+  assert.deepEqual(unpackReply('Suggested alternative (UTC): invalid'),{suggestion:null,note:'Suggested alternative (UTC): invalid'});
+  assert.throws(()=>packReply('x'.repeat(500),alternative),/shorten/);
+  assert.equal(packReply('x'.repeat(500),null).length,500);
+  assert.ok(sameSuggestion(alternative,unpackReply(saved).suggestion));
+});
+test('alternative appears when all times have no firm yes, with date validation',()=>{
+  const slots=[{id:'a'},{id:'b'}], now=Date.parse('2030-01-01T00:00:00Z');
+  assert.equal(noMatch(slots,{a:'no',b:'no'}),true);
+  assert.equal(noMatch(slots,{a:'maybe',b:'no'}),true);
+  assert.equal(noMatch(slots,{a:'yes',b:'no'}),false);
+  assert.equal(noMatch(slots,{a:'no'}),false);
+  assert.throws(()=>validateSuggestion('','',now),/Choose/);
+  assert.throws(()=>validateSuggestion('2029-01-01T16:00:00Z','2029-01-01T18:00:00Z',now),/future/);
+  assert.throws(()=>validateSuggestion('2030-02-01T18:00:00Z','2030-02-01T16:00:00Z',now),/after/);
 });
