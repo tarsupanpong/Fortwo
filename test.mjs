@@ -21,6 +21,8 @@ test('static pages and authenticated same-origin API relay', async () => {
     assert.equal((await fetch(base+'/rose-garden.webp')).headers.get('Content-Type'),'image/webp');
     assert.equal((await fetch(base+'/healthz')).status,200);
     assert.match((await fetch(base+'/suggestions.js')).headers.get('content-type'),/javascript/);
+    assert.match((await fetch(base+'/access.js')).headers.get('content-type'),/javascript/);
+    assert.equal((await fetch(base+'/p/'+'A'.repeat(22)+'?preview=1')).status,200);
     const result=await fetch(base+'/api/polls/'+'A'.repeat(22)+'/reply',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+'A'.repeat(32),'Cookie':'secret=notforwarded'},body:JSON.stringify({name:'Example',note:'',votes:{}})});
     assert.equal(result.status,200);
     assert.equal(result.headers.get('set-cookie'),null);
@@ -54,4 +56,30 @@ test('alternative appears when all times have no firm yes, with date validation'
   assert.throws(()=>validateSuggestion('','',now),/Choose/);
   assert.throws(()=>validateSuggestion('2029-01-01T16:00:00Z','2029-01-01T18:00:00Z',now),/future/);
   assert.throws(()=>validateSuggestion('2030-02-01T18:00:00Z','2030-02-01T16:00:00Z',now),/after/);
+});
+
+import {invitationPath,uniquePlans,storedHostKey,resolveAccess} from './public/access.js';
+test('one public link selects the host only on a remembered device',()=>{
+  const id='A'.repeat(22),key='B'.repeat(32),href=invitationPath(id);
+  const hostStore=k=>k==='host:'+id?key:null, guestStore=()=>null;
+  assert.equal(href,'/p/'+id);
+  assert.ok(!href.includes(key));
+  assert.deepEqual(resolveAccess({pathname:href},hostStore),{mode:'host',id,key,legacy:false});
+  assert.deepEqual(resolveAccess({pathname:href},guestStore),{mode:'guest',id,preview:false});
+  assert.deepEqual(resolveAccess({pathname:href,search:'?preview=1'},hostStore),{mode:'guest',id,preview:true});
+  assert.deepEqual(resolveAccess({pathname:href,search:'?preview=1'},guestStore),{mode:'guest',id,preview:false});
+  assert.deepEqual(resolveAccess({pathname:href,hash:'#'+key},guestStore),{mode:'guest',id,preview:false});
+  assert.deepEqual(resolveAccess({pathname:'/host/'+id,hash:'#'+key},guestStore),{mode:'host',id,key,legacy:true});
+  assert.deepEqual(resolveAccess({pathname:'/invite/'+id},hostStore),{mode:'host',id,key,legacy:false});
+  assert.deepEqual(resolveAccess({pathname:'/host/'+id,hash:'#wrong'},guestStore),{mode:'guest',id,preview:false});
+  assert.deepEqual(resolveAccess({pathname:'/'},hostStore),{mode:'create'});
+});
+test('legacy saved plans merge into one link while retaining the host credential',()=>{
+  const id='C'.repeat(22),key='D'.repeat(32);
+  const guest={id,title:'Dinner',kind:'guest',key:null},host={id,title:'Dinner',kind:'host',key};
+  assert.deepEqual(uniquePlans([guest,host]),[host]);
+  assert.deepEqual(uniquePlans([host,guest]),[host]);
+  assert.equal(storedHostKey(id,k=>k==='saved-plans'?JSON.stringify([guest,host]):null),key);
+  assert.equal(storedHostKey('E'.repeat(22),k=>k==='saved-plans'?JSON.stringify([guest,host]):null),null);
+  assert.equal(storedHostKey(id,()=>'{bad json'),null);
 });

@@ -16,6 +16,7 @@ const assets = {
   '/offline.html':'text/html; charset=utf-8',
   '/app.js':'text/javascript; charset=utf-8',
   '/suggestions.js':'text/javascript; charset=utf-8',
+  '/access.js':'text/javascript; charset=utf-8',
   '/pwa.js':'text/javascript; charset=utf-8',
   '/sw.js':'text/javascript; charset=utf-8',
   '/style.css':'text/css; charset=utf-8',
