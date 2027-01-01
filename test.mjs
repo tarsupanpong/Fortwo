@@ -22,6 +22,7 @@ test('static pages and authenticated same-origin API relay', async () => {
     assert.equal((await fetch(base+'/healthz')).status,200);
     assert.match((await fetch(base+'/suggestions.js')).headers.get('content-type'),/javascript/);
     assert.match((await fetch(base+'/access.js')).headers.get('content-type'),/javascript/);
+    assert.match((await fetch(base+'/connection.js')).headers.get('content-type'),/javascript/);
     assert.equal((await fetch(base+'/p/'+'A'.repeat(22)+'?preview=1')).status,200);
     const result=await fetch(base+'/api/polls/'+'A'.repeat(22)+'/reply',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+'A'.repeat(32),'Cookie':'secret=notforwarded'},body:JSON.stringify({name:'Example',note:'',votes:{}})});
     assert.equal(result.status,200);
@@ -82,4 +83,33 @@ test('legacy saved plans merge into one link while retaining the host credential
   assert.equal(storedHostKey(id,k=>k==='saved-plans'?JSON.stringify([guest,host]):null),key);
   assert.equal(storedHostKey('E'.repeat(22),k=>k==='saved-plans'?JSON.stringify([guest,host]):null),null);
   assert.equal(storedHostKey(id,()=>'{bad json'),null);
+});
+
+import {requestJson,retryRead,isTemporary} from './public/connection.js';
+test('opening an invitation recovers from a temporary non-JSON response',async()=>{
+  let calls=0,notices=0;
+  const fetcher=async()=>++calls===1?new Response('<html>Waking up</html>',{status:200,headers:{'content-type':'text/html'}}):
+    new Response(JSON.stringify({id:'example'}),{headers:{'content-type':'application/json'}});
+  const result=await retryRead(()=>requestJson('/api/polls/example','GET',null,null,{fetcher}),{delays:[0],pause:async()=>{},onRetry:()=>notices++});
+  assert.deepEqual(result,{id:'example'});
+  assert.equal(calls,2);assert.equal(notices,1);
+});
+test('temporary connection errors retry, but missing invitations and auth errors do not',async()=>{
+  let calls=0;
+  for(const status of [401,403,404]){
+    calls=0;
+    const fetcher=async()=>{calls++;return new Response(JSON.stringify({error:'Not available'}),{status,headers:{'content-type':'application/json'}})};
+    await assert.rejects(()=>retryRead(()=>requestJson('/api/polls/example','GET',null,null,{fetcher}),{delays:[0,0],pause:async()=>{}}),e=>e.status===status);
+    assert.equal(calls,1);
+  }
+  calls=0;
+  const fetcher=async()=>{if(++calls<3)throw new TypeError('network');return new Response('{"ok":true}',{headers:{'content-type':'application/json'}})};
+  assert.deepEqual(await retryRead(()=>requestJson('/api/polls/example','GET',null,null,{fetcher}),{delays:[0,0],pause:async()=>{}}),{ok:true});
+  assert.equal(calls,3);
+});
+test('a failed write is reported without retrying it',async()=>{
+  let calls=0;
+  const fetcher=async()=>{calls++;return new Response('Not available',{status:502,headers:{'content-type':'text/html'}})};
+  await assert.rejects(()=>requestJson('/api/polls','POST',{title:'Example'},null,{fetcher}),e=>isTemporary(e));
+  assert.equal(calls,1);
 });

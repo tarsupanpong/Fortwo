@@ -17,6 +17,7 @@ const assets = {
   '/app.js':'text/javascript; charset=utf-8',
   '/suggestions.js':'text/javascript; charset=utf-8',
   '/access.js':'text/javascript; charset=utf-8',
+  '/connection.js':'text/javascript; charset=utf-8',
   '/pwa.js':'text/javascript; charset=utf-8',
   '/sw.js':'text/javascript; charset=utf-8',
   '/style.css':'text/css; charset=utf-8',
@@ -73,10 +74,22 @@ export function createApp({origin = process.env.POLL_API_ORIGIN, allowLocal = fa
           payload = await body(req);
           headers['Content-Type'] = 'application/json';
         }
-        const reply = await fetch(upstream + route, {method:req.method, headers, body:payload, redirect:'error', signal:AbortSignal.timeout(15000)});
-        if (!reply.headers.get('content-type')?.includes('application/json')) throw new Error('Unexpected backend response.');
-        const data = await reply.json();
-        return json(res,reply.status,data);
+        // Log only a non-identifying error category, never an invitation ID,
+        // guest name, message, access key, request URL, or backend content.
+        const kind=route==='/api/polls'?'create':apiPath.exec(route)?.[1]||'guest';
+        try {
+          const reply = await fetch(upstream + route, {method:req.method, headers, body:payload, redirect:'error', signal:AbortSignal.timeout(15000)});
+          if (!reply.headers.get('content-type')?.includes('application/json')) {
+            console.warn('Poll backend returned non-JSON', {kind,method:req.method,status:reply.status});
+            return json(res,502,{error:'The service is temporarily unavailable. Please try again.'});
+          }
+          const data = await reply.json();
+          if(reply.status>=500)console.warn('Poll backend temporarily unavailable',{kind,method:req.method,status:reply.status});
+          return json(res,reply.status,data);
+        } catch(error) {
+          console.warn('Poll backend request failed',{kind,method:req.method,reason:error.name==='TimeoutError'?'timeout':'connection'});
+          return json(res,502,{error:'The service is temporarily unavailable. Please try again.'});
+        }
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') return json(res,405,{error:'Method not allowed.'});
       const filename = route === '/' || /^\/(?:p|host|invite)\/[A-Za-z0-9_-]{22}$/.test(route) ? '/index.html' : route;

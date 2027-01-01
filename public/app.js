@@ -1,13 +1,22 @@
 import {packReply,unpackReply,validateSuggestion,noMatch,sameSuggestion} from './suggestions.js';
 import {invitationPath,uniquePlans,storedHostKey,resolveAccess} from './access.js';
+import {requestJson,retryRead,isTemporary} from './connection.js';
 'use strict';
 const $=s=>document.querySelector(s), app=$('#app'), zone=Intl.DateTimeFormat().resolvedOptions().timeZone, esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const store={get(k){try{return localStorage.getItem(k)}catch{return null}},set(k,v){try{localStorage.setItem(k,v)}catch{}}};
 function savePlan(id,title,key,kind){try{let plans=uniquePlans(JSON.parse(store.get('saved-plans')||'[]'));const old=plans.find(x=>x.id===id&&x.kind==='host');plans=plans.filter(x=>x.id!==id);plans.unshift(kind==='guest'&&old?old:{id,title,key:kind==='host'?key:null,kind});store.set('saved-plans',JSON.stringify(plans.slice(0,50)))}catch{}}
 function forgetHost(id){store.set('host:'+id,'');try{const plans=JSON.parse(store.get('saved-plans')||'[]').filter(x=>x.id!==id||x.kind!=='host');store.set('saved-plans',JSON.stringify(plans))}catch{}}
 function savedPlans(){try{const plans=uniquePlans(JSON.parse(store.get('saved-plans')||'[]'));if(!plans.length)return '';return `<section class="panel"><h2>My plans on this device</h2>${plans.map(p=>`<a class="saved-link" href="${esc(invitationPath(p.id))}">${esc(p.title)}<span>${p.kind==='host'?'Manage invitation':'View invitation'}</span></a>`).join('')}</section>`}catch{return ''}}
-async function api(url,method='GET',data,key){const r=await fetch(url,{cache:'no-store',method,headers:{...(data?{'Content-Type':'application/json'}:{}),...(key?{Authorization:'Bearer '+key}:{})},...(data?{body:JSON.stringify(data)}:{})});const j=await r.json();if(!r.ok)throw Object.assign(Error(j.error||'Request failed'),{status:r.status});return j}
-const error=e=>{const t=$('#error');if(t)t.textContent=e.message||e;else app.innerHTML=`<section class="panel"><h2>Unable to open</h2><p>${esc(e.message||e)}</p><a href="/" class="button">Create an invitation</a></section>`};
+const api=requestJson;
+function openPoll(url,key){
+ app.innerHTML='<section class="panel"><h2>Opening your invitation…</h2><p role="status" id="connection-status" class="muted">Connecting to ForTwo. This may take a moment.</p></section>';
+ return retryRead(()=>api(url,'GET',null,key),{onRetry:()=>{const p=$('#connection-status');if(p)p.textContent="ForTwo is taking a little longer to connect. We’re trying again automatically. Please leave this page open."}});
+}
+const error=e=>{const t=$('#error');if(t)t.textContent=e.message||e;else{
+ const temporary=isTemporary(e);
+ app.innerHTML=`<section class="panel"><h2>${temporary?'Still connecting…':'Unable to open'}</h2><p>${temporary?'ForTwo may be waking up or having a connection problem. Your invitation link is still the same.':esc(e.message||e)}</p><div class="row"><button type="button" class="primary" id="retry-open">Try again</button><a href="/" class="button outline">Home</a></div></section>`;
+ $('#retry-open').onclick=()=>location.reload();
+ }};
 const fmt=(v,opts,z=zone)=>new Intl.DateTimeFormat(undefined,{...opts,timeZone:z}).format(new Date(v));
 const label=s=>`${fmt(s.start,{weekday:'long',day:'numeric',month:'long',year:'numeric'})} · ${fmt(s.start,{hour:'numeric',minute:'2-digit'})} – ${fmt(s.end,{hour:'numeric',minute:'2-digit',...((new Date(s.end).toDateString()!==new Date(s.start).toDateString())?{weekday:'short',day:'numeric',month:'short'}:{})})}`;
 const stamp=v=>new Date(v).toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'');
@@ -48,7 +57,7 @@ function calendarView(slots,votes,month,selected,disabled){
 }
 async function guest(id,preview=false){
  const k='reply:'+id;
- let key=preview?null:store.get(k),p=await api('/api/polls/'+id,'GET',null,key),votes={...p.own?.votes},name=p.own?.name||'';
+ let key=preview?null:store.get(k),p=await openPoll('/api/polls/'+id,key),votes={...p.own?.votes},name=p.own?.name||'';
  let {note,suggestion}=unpackReply(p.own?.note),priorNoMatch=false;
  const slots=ordered(p);let view='table',month=dayKey(slots[0].start).slice(0,7),selected=dayKey(slots[0].start),queued=false,saving=false,dirty=false,saveTimer=null;
  if(!preview)savePlan(id,p.title,null,'guest');document.body.dataset.theme=p.theme;
@@ -132,7 +141,7 @@ async function guest(id,preview=false){
  setInterval(async()=>{try{const fresh=await api('/api/polls/'+id,'GET',null,key);const change=fresh.confirmed!==p.confirmed||fresh.deadline!==p.deadline||fresh.votingClosed!==p.votingClosed;p=fresh;if(change){if(p.confirmed||p.votingClosed){votes={...p.own?.votes};name=p.own?.name||name;({note,suggestion}=unpackReply(p.own?.note));}render()}}catch{}},5000);
 }
 async function dashboard(id,key){
- const k='host:'+id;let p=await api('/api/polls/'+id+'/host','GET',null,key);
+ const k='host:'+id;let p=await openPoll('/api/polls/'+id+'/host',key);
  store.set(k,key);savePlan(id,p.title,key,'host');const remembered=storedHostKey(id,k=>store.get(k))===key;
  if(remembered&&(location.pathname!==invitationPath(id)||location.search||location.hash))history.replaceState(null,'',invitationPath(id));
  document.body.dataset.theme=p.theme;
